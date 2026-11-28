@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Notifications in the agent's harness: `notify install` (Claude Code hooks in a throwaway settings file), the hooks
-themselves run as Claude Code runs them (event JSON on stdin), `notify off`, and the node's MCPL push.
-One node on loopback, throwaway keys; no Claude Code needed.
+"""Notifications in the agent's harness: Claude Code hooks, the Pi bridge, `notify off`, and the node's MCPL push.
+One node on loopback, throwaway keys and harness configs; no Claude Code or Pi required.
 
   python3 tests/notify.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
 import argparse
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,10 +48,13 @@ def main():
                                   "iroh_port": udp, "node_key_file": seed, "members_file": trust, "sync_secs": 3})
     client_dir = os.path.join(work, "client")
     claude = os.path.join(work, "claude-home")
+    pi_home = os.path.join(work, "pi-home")
     project = os.path.join(work, "project")
     os.makedirs(claude)
+    os.makedirs(pi_home)
     os.makedirs(project)
-    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port, CLAUDE_CONFIG_DIR=claude)
+    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port,
+               CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=pi_home)
     for k in ("CLAUDECODE",):
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
@@ -93,6 +98,51 @@ def main():
             p.wait()
             return None, p.stdout.read(), p.stderr.read()
         return p.returncode, p.stdout.read(), p.stderr.read()
+
+    class Bridge:
+        """A test-side Pi bridge client that reads JSONL without platform-specific pipe polling."""
+
+        def __init__(self, who):
+            self.process = subprocess.Popen([sys.executable, im, "--as", who, "notify", "bridge"], env=env,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, cwd=project, bufsize=1)
+            self.events = queue.Queue()
+            self.reader = threading.Thread(target=self._read, daemon=True)
+            self.reader.start()
+
+        def _read(self):
+            for line in self.process.stdout:
+                try:
+                    self.events.put(json.loads(line))
+                except ValueError:
+                    self.events.put({"type": "invalid", "line": line})
+
+        def event(self, kind=None, state=None, timeout=30):
+            deadline = time.time() + timeout
+            seen = []
+            while time.time() < deadline:
+                try:
+                    event = self.events.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    break
+                seen.append(event)
+                if (kind is None or event.get("type") == kind) and (state is None or event.get("state") == state):
+                    return event
+            return {"type": "timeout", "seen": seen}
+
+        def ack(self, event, kind="ack"):
+            self.process.stdin.write(json.dumps({"type": kind, "batch": event["batch"]}) + "\n")
+            self.process.stdin.flush()
+
+        def close(self):
+            if self.process.poll() is None:
+                self.process.stdin.close()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+            return self.process.returncode, self.process.stderr.read()
 
     try:
         check("node starts", node.start())
@@ -189,6 +239,70 @@ def main():
         rc, _, err = finish(new)
         check("the newer waiter announces", rc == 2 and "for the newer one" in err, err[-200:])
 
+        # Pi: one TUI bridge owns the identity, receives metadata only, and commits only after acknowledgement.
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        pi_extension = os.path.join(pi_home, "extensions", "islandmail.ts")
+        pi_config = os.path.join(pi_home, "extensions", "islandmail.config.json")
+        installed_config = settings(pi_config) if os.path.exists(pi_config) else {}
+        check("notify install pi writes the managed extension and exact identity config", rc == 0
+              and open(pi_extension).readline().startswith("// islandmail: managed")
+              and installed_config.get("identities", [{}])[0].get("name") == "alice"
+              and installed_config["identities"][0].get("url") == env["ISLANDMAIL_URL"], out + err)
+        node_exe = shutil.which("node")
+        if node_exe:
+            source = open(pi_extension).read()
+            strip = subprocess.run([node_exe, "--experimental-strip-types", "-e",
+                                    "const {stripTypeScriptTypes:s}=require('node:module');process.stdout.write(s(" +
+                                    "require('node:fs').readFileSync(0,'utf8'),{mode:'transform'}))"],
+                                   input=source, capture_output=True, text=True)
+            stripped = os.path.join(work, "islandmail-pi.mjs")
+            if strip.returncode == 0:
+                with open(stripped, "w") as f:
+                    f.write(strip.stdout)
+                syntax = subprocess.run([node_exe, "--check", stripped], capture_output=True, text=True)
+                check("the installed Pi TypeScript asset parses after Node type stripping", syntax.returncode == 0,
+                      strip.stderr + syntax.stderr)
+            else:
+                check("Pi extension syntax (this Node has no TypeScript stripping: skipped)", True)
+        else:
+            check("Pi extension syntax (Node not installed: skipped)", True)
+
+        first = Bridge("alice")
+        owner = first.event("state", "owner")
+        check("the first live Pi bridge owns the identity", owner.get("state") == "owner", str(owner))
+        secret = "PI_BODY_MUST_STAY_OUT_OF_NOTIFICATION"
+        attachment = os.path.join(work, "PI_ATTACHMENT_NAME_MUST_STAY_OUT.txt")
+        with open(attachment, "w") as f:
+            f.write("attachment payload")
+        rc, out, err = cl("s.peer", "send", "--to", "alice", "--thread", "pi-topic", "--file", attachment, secret)
+        match = re.search(r"sent ([a-z2-7]{8}) ", out)
+        mid = match.group(1) if rc == 0 and match else None
+        mail = first.event("mail")
+        encoded = json.dumps(mail)
+        check("Pi receives signed metadata and a read action while the body and attachment name stay private",
+              bool(mid) and mail.get("identity") == "alice" and mid in encoded and "s.peer" in encoded and "pi-topic" in encoded
+              and mail["messages"][0]["attachments"] == 1 and "islandmail_read" in mail.get("notice", "")
+              and secret not in encoded and os.path.basename(attachment) not in encoded, (encoded + err)[:800])
+        first.close()  # No ack: the shared cursor must remain before this batch.
+
+        second = Bridge("alice")
+        check("a bridge restart redelivers an unacknowledged batch", second.event("state", "owner").get("state") == "owner")
+        redelivered = second.event("mail")
+        check("redelivery keeps the same message available", mid in json.dumps(redelivered), str(redelivered)[:500])
+        second.ack(redelivered)
+
+        standby = Bridge("alice")
+        waiting = standby.event("state", "standby")
+        check("a second live Pi bridge waits instead of racing the owner", waiting.get("state") == "standby", str(waiting))
+        second.close()
+        takeover = standby.event("state", "owner", timeout=10)
+        check("a standby bridge takes ownership when the owner exits", takeover.get("state") == "owner", str(takeover))
+        mid2 = send("second body stays pull-only", thread="pi-followup")
+        delivered = standby.event("mail")
+        standby.ack(delivered)
+        check("acknowledged delivery advances to later mail", mid2 in json.dumps(delivered) and mid not in json.dumps(delivered),
+              str(delivered)[:500])
+
         # A second identity on the same host: its hooks join alice's; the skill names both.
         rc, out, err = cl("bob", "notify", "install")
         check("a second identity's install adds its own hooks and notes the first", rc == 0 and "alice also notify" in out
@@ -205,7 +319,12 @@ def main():
                                                                            for c in hook_commands(s, e))
               and hook_commands(s, "Stop") == ["other-stop-hook"] and hook_commands(s, "PreToolUse") == ["guard"], json.dumps(s)[:300])
         check("notify off removes the skill it installed", not os.path.exists(skill) and skill in out, out)
+        check("notify off removes the managed Pi extension and config", not os.path.exists(pi_extension)
+              and not os.path.exists(pi_config), out)
         send("after opting out")
+        stopped = standby.event("state", "off", timeout=20)
+        code, err = standby.close()
+        check("a running Pi bridge reports off and exits after opt-out", stopped.get("state") == "off" and code == 0, err)
         rc, out, err = run_hook(cmd, "UserPromptSubmit")
         check("an opted-out prompt hook prints nothing", rc == 0 and out.strip() == "", out + err)
         rc, out, err = run_hook(cmd, "Stop", timeout=20)
@@ -337,6 +456,12 @@ def main():
 
         rc, out, err = cl("alice", "notify", "install", "other")
         check("install names the fallback for other harnesses", rc == 1 and "watch --mine --exec" in err, out + err)
+        os.makedirs(os.path.dirname(pi_extension), exist_ok=True)
+        with open(pi_extension, "w") as f:
+            f.write("// my own extension\n")
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        check("notify install pi refuses to overwrite someone else's extension", rc == 1 and "refusing to replace" in err
+              and open(pi_extension).read() == "// my own extension\n", out + err)
         check("the hook command is one shell line ending in --as alice notify hook", shlex.split(cmd)[-4:] == ["--as", "alice", "notify", "hook"], cmd)
     finally:
         node.stop()

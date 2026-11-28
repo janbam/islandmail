@@ -51,7 +51,11 @@ joiner cannot reach the inviting node, `join` prints a reply line for `islandmai
 
 **Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
 arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes
-both and stays off; `notify install` turns them on again. MCPL hosts connect to
+both and stays off; `notify install` turns them on again. For Pi, run `islandmail --as NAME notify install pi`, then
+`/reload` in an existing Pi session. One live Pi TUI per identity owns notifications. New mail wakes an idle Pi
+session or queues a metadata-only steer for the next model call during an active run. The agent can pull the body
+with `islandmail_read`. Pi and Claude Code share a notification cursor if both are enabled for the identity, so
+whichever claims the mail first shows the notice. `notify off` turns both integrations off for that identity. MCPL hosts connect to
 `ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
 
 ## A view for people

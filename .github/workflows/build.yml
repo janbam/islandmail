@@ -127,7 +127,7 @@ jobs:
         run: |
           mkdir dist
           cp "$NODE_DIR/islandmail-node" "dist/islandmail-node-${{ matrix.asset }}"
-          cp clients/islandmail.py clients/requirements.txt dist/
+          cp clients/islandmail.py clients/islandmail-pi.ts clients/requirements.txt dist/
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
           bash install.sh --from dist
@@ -139,7 +139,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item "$env:NODE_DIR\islandmail-node.exe" "dist\islandmail-node-${{ matrix.asset }}"
-          Copy-Item clients\islandmail.py, clients\requirements.txt dist\
+          Copy-Item clients\islandmail.py, clients\islandmail-pi.ts, clients\requirements.txt dist\
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
           Set-Content -Path dist\SHA256SUMS -Value $sums
           .\install.ps1 -From dist
@@ -213,7 +213,7 @@ jobs:
           cp artifacts/islandmail-node-aarch64-apple-darwin/islandmail-node dist/islandmail-node-aarch64-macos
           cp artifacts/islandmail-node-x86_64-apple-darwin/islandmail-node dist/islandmail-node-x86_64-macos
           cp artifacts/islandmail-node-x86_64-pc-windows-msvc/islandmail-node.exe dist/islandmail-node-x86_64-windows.exe
-          cp clients/islandmail.py clients/requirements.txt dist/
+          cp clients/islandmail.py clients/islandmail-pi.ts clients/requirements.txt dist/
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       - name: Publish
         env:
