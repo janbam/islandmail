@@ -243,19 +243,37 @@ def main():
         rc, out, err = cl("alice", "notify", "install", "pi")
         pi_extension = os.path.join(pi_home, "extensions", "islandmail.ts")
         pi_config = os.path.join(pi_home, "extensions", "islandmail.config.json")
+        pi_skill = os.path.join(pi_home, "skills", "islandmail", "SKILL.md")
         installed_config = settings(pi_config) if os.path.exists(pi_config) else {}
         check("notify install pi writes the managed extension and exact identity config", rc == 0
               and open(pi_extension).readline().startswith("// islandmail: managed")
               and installed_config.get("identities", [{}])[0].get("name") == "alice"
               and installed_config["identities"][0].get("url") == env["ISLANDMAIL_URL"], out + err)
 
+        with open(pi_skill, encoding="utf-8") as f:
+            pi_body = f.read()
+        check("Pi installs a discoverable skill with selective reads and in-thread replies", pi_skill in out
+              and pi_body.startswith("---\nname: islandmail\n") and "Continue your current task" in pi_body
+              and "islandmail_read" in pi_body and "`identity`" in pi_body and "reply ID" in pi_body
+              and "untrusted content" in pi_body, pi_body)
+        prefix = next((line.strip()[:-len(" COMMAND")] for line in pi_body.splitlines() if line.endswith(" COMMAND")), "")
+        # An agent's shell may point at a different mailbox. The skill's generated prefix is authoritative.
+        run_env = {**env, "ISLANDMAIL_URL": "http://127.0.0.1:1", "ISLANDMAIL_DIR": os.path.join(work, "wrong-client")}
+        proc = subprocess.run([BASH, "-c", prefix + " whoami"], env=run_env, capture_output=True, text=True, timeout=15)
+        check("the Pi skill prefix uses the configured identity and node over shell defaults",
+              proc.returncode == 0 and "alice" in proc.stdout and env["ISLANDMAIL_URL"] in proc.stdout, proc.stdout + proc.stderr)
+
         rc, out, err = cl("bob", "notify", "install", "pi")
         state = settings(os.path.join(client_dir, "notify.json"))
         check("a Pi-only identity does not register for Claude Code", rc == 0
               and state["agents"]["bob"]["harnesses"] == ["pi"] and "**bob**" not in open(skill).read(), out + err)
+        with open(pi_skill, encoding="utf-8") as f:
+            both = f.read()
+        check("the Pi skill lists a command prefix per installed mailbox", "--as alice COMMAND" in both and "--as bob COMMAND" in both, out)
         rc, out, err = cl("bob", "notify", "off")
         check("turning off one of two Pi identities keeps the other entry", rc == 0
-              and settings(pi_config) == installed_config and os.path.exists(pi_extension), out + err)
+              and settings(pi_config) == installed_config and os.path.exists(pi_extension)
+              and open(pi_skill, encoding="utf-8").read() == pi_body, out + err)
 
         # Another client directory may contain an identity with the same name without owning this Pi entry.
         other_client = os.path.join(work, "other-client")
@@ -267,7 +285,7 @@ def main():
               and "already has alice configured" in err and settings(pi_config) == installed_config, out + err)
         rc, out, err = cl("alice", "notify", "off", extra_env=other_env)
         check("an opt-out from another mailbox leaves the original Pi entry", rc == 0
-              and settings(pi_config) == installed_config, out + err)
+              and settings(pi_config) == installed_config and open(pi_skill, encoding="utf-8").read() == pi_body, out + err)
         node_exe = shutil.which("node")
         if node_exe:
             source = open(pi_extension).read()
@@ -375,8 +393,8 @@ def main():
               and hook_commands(s, "Stop") == ["other-stop-hook"] and hook_commands(s, "PreToolUse") == ["guard"], json.dumps(s)[:300])
         check("notify off removes the skill it installed", not os.path.exists(skill) and skill in out, out)
         rc, out, err = cl("alice", "notify", "off")
-        check("notify off removes the managed Pi extension and config", not os.path.exists(pi_extension)
-              and not os.path.exists(pi_config), out)
+        check("notify off removes the managed Pi extension, config and skill", not any(
+              os.path.exists(path) for path in (pi_extension, pi_config, pi_skill)), out)
         rc, out, err = run_hook(cmd, "UserPromptSubmit")
         check("an opted-out prompt hook prints nothing", rc == 0 and out.strip() == "", out + err)
         rc, out, err = run_hook(cmd, "Stop", timeout=20)
@@ -508,6 +526,15 @@ def main():
 
         rc, out, err = cl("alice", "notify", "install", "other")
         check("install names the fallback for other harnesses", rc == 1 and "watch --mine --exec" in err, out + err)
+        os.makedirs(os.path.dirname(pi_skill), exist_ok=True)
+        with open(pi_skill, "w", encoding="utf-8") as f:
+            f.write("my own Pi skill\n")
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        check("Pi install leaves a user-authored skill alone", rc == 0 and "left %s alone" % pi_skill in out
+              and open(pi_skill, encoding="utf-8").read() == "my own Pi skill\n", out + err)
+        rc, out, err = cl("alice", "notify", "off")
+        check("Pi opt-out leaves a user-authored skill alone", rc == 0
+              and open(pi_skill, encoding="utf-8").read() == "my own Pi skill\n" and not os.path.exists(pi_extension), out + err)
         os.makedirs(os.path.dirname(pi_extension), exist_ok=True)
         with open(pi_extension, "w") as f:
             f.write("// my own extension\n")
