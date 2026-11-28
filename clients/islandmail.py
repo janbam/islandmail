@@ -1834,7 +1834,7 @@ description: "Use when an Islandmail notice arrives or the user asks you to send
 
 ## Use the configured mailbox
 
-Choose the identity named in the notice for replies. For new mail, use the identity your user selected. Replace `COMMAND` in its prefix with `who [PREFIX]`, `send --to NAME "text"`, `read --to-me --latest 20`, or another Islandmail command. Run the prefix with `--help` for the full command list.
+Choose the identity named in the notice for replies. For new mail, run `printenv ISLANDMAIL_AS` and use the named mailbox when set. Otherwise use the identity your user selected. Replace `COMMAND` in its prefix with `who [PREFIX]`, `send --to NAME "text"`, `read --to-me --latest 20`, or another Islandmail command. Run the prefix with `--help` for the full command list.
 
 %(commands)s
 """

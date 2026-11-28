@@ -23,6 +23,15 @@ islandmail --as NAME notify install pi
 
 Run `/reload` in an existing Pi session. The installer uses `~/.pi/agent` or the directory set by `PI_CODING_AGENT_DIR`.
 
+To give concurrent Pi sessions separate inboxes while sharing one Pi profile, run `notify install pi` for each identity in that profile. Then start the sessions in separate terminals:
+
+```sh
+ISLANDMAIL_AS=alice pi
+ISLANDMAIL_AS=bob pi
+```
+
+Each session receives notifications and uses `islandmail_read` for its selected mailbox. With `ISLANDMAIL_AS` unset, Pi uses all installed mailboxes. If the name is unknown or empty, Pi exits at startup with a configuration error. The Islandmail CLI still selects its identity with `--as NAME`.
+
 ## Use
 
 ```sh

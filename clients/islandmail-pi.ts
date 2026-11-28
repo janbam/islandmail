@@ -272,8 +272,15 @@ async function readMessage(config: IdentityConfig, id: string, signal: AbortSign
 
 /** Register metadata notifications and an explicit message-body read boundary. */
 export default function islandmailExtension(pi: ExtensionAPI): void {
-	const config = readConfig();
-	const byName = new Map(config.identities.map((identity) => [identity.name, identity]));
+	const { identities } = readConfig();
+	const selected = process.env.ISLANDMAIL_AS;
+	// Scope both the bridge and the read tool before either can use an identity.
+	const activeIdentities = selected === undefined ? identities : identities.filter(({ name }) => name === selected);
+	if (selected !== undefined && activeIdentities.length === 0) {
+		const names = identities.map(({ name }) => name).join(", ") || "none";
+		throw new Error(`ISLANDMAIL_AS=${JSON.stringify(selected)} does not match an installed Islandmail identity (installed: ${names}). Set it to an installed name or unset it before starting Pi.`);
+	}
+	const byName = new Map(activeIdentities.map((identity) => [identity.name, identity]));
 	const runtimes = new Map<string, BridgeRuntime>();
 	const idOwners = new Map<string, Set<string>>();
 
@@ -285,7 +292,7 @@ export default function islandmailExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object(
 			{
 				id: Type.String({ description: "Message ID" }),
-				identity: Type.Optional(Type.String({ description: "Receiving identity when several are configured" })),
+				identity: Type.Optional(Type.String({ description: "Receiving identity when this session uses several mailboxes" })),
 			},
 			{ additionalProperties: false },
 		),
@@ -293,7 +300,7 @@ export default function islandmailExtension(pi: ExtensionAPI): void {
 			// Resolve the notification's owner first, then require clarity when several identities remain possible.
 			const owners = idOwners.get(params.id);
 			const name = params.identity || (owners?.size === 1 ? owners.values().next().value : undefined)
-				|| (config.identities.length === 1 ? config.identities[0].name : undefined);
+				|| (activeIdentities.length === 1 ? activeIdentities[0].name : undefined);
 			if (!name) throw new Error("Several Islandmail identities are configured; pass the identity from the notification");
 			const identity = byName.get(name);
 			if (!identity) throw new Error(`Islandmail identity ${name} is not configured in this Pi session`);
@@ -305,7 +312,7 @@ export default function islandmailExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		// Only a human-facing TUI may own global mail notifications; subagents and automation retain the read tool.
 		if (ctx.mode !== "tui") return;
-		for (const identity of config.identities) {
+		for (const identity of activeIdentities) {
 			const runtime: BridgeRuntime = {
 				config: identity,
 				state: "starting",

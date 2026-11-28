@@ -269,7 +269,8 @@ def main():
               and state["agents"]["bob"]["harnesses"] == ["pi"] and "**bob**" not in open(skill).read(), out + err)
         with open(pi_skill, encoding="utf-8") as f:
             both = f.read()
-        check("the Pi skill lists a command prefix per installed mailbox", "--as alice COMMAND" in both and "--as bob COMMAND" in both, out)
+        check("the Pi skill uses the session selector to choose among installed mailbox prefixes",
+              "printenv ISLANDMAIL_AS" in both and "--as alice COMMAND" in both and "--as bob COMMAND" in both, both)
         rc, out, err = cl("bob", "notify", "off")
         check("turning off one of two Pi identities keeps the other entry", rc == 0
               and settings(pi_config) == installed_config and os.path.exists(pi_extension)
