@@ -12,6 +12,7 @@ node (holding alice's key, as for an agent on MCPL) adds them to the room itself
 import argparse
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -110,6 +111,8 @@ def main():
                    RUST_BACKTRACE="1", CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
                    PI_CODING_AGENT_DIR=os.path.join(work, host, "pi"), PATH=pi_bin + os.pathsep + os.environ.get("PATH", ""))
         env.pop("CLAUDECODE", None)
+        if args[0] == "join":
+            env["ISLANDMAIL_URL"] = "http://127.0.0.1:1"  # join must print its selected node, not this inherited URL
         p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
 
@@ -185,7 +188,9 @@ def main():
               all(any("--as bob notify hook" in h["command"] for g in b_hooks.get(e, []) for h in g["hooks"])
                   for e in ("SessionStart", "Stop", "UserPromptSubmit")) and "notifications on for bob" in err, err[-300:])
         check("join suggests Pi's opt-in command without installing any Pi files",
-              "islandmail --as bob notify install pi" in err and not os.path.exists(os.path.join(work, "b", "pi")), err[-600:])
+              "ISLANDMAIL_URL=http://127.0.0.1:%d ISLANDMAIL_DIR=%s islandmail%s --as bob notify install pi" % (
+                  fresh["b"][2], shlex.quote(os.path.join(work, "b", "client")), ".cmd" if os.name == "nt" else "") in err
+              and not os.path.exists(os.path.join(work, "b", "pi")), err[-900:])
         check("join on a host with no node, no reply step", rc == 0 and out.startswith("joined as bob")
               and "alice/plan" in out and "imr1" not in out, (out + err)[-400:])
         check("join started B's node", pid("b") is not None)

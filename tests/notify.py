@@ -535,6 +535,14 @@ def main():
         rc, out, err = cl("alice", "notify", "off")
         check("Pi opt-out leaves a user-authored skill alone", rc == 0
               and open(pi_skill, encoding="utf-8").read() == "my own Pi skill\n" and not os.path.exists(pi_extension), out + err)
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        os.unlink(pi_skill)
+        os.mkdir(pi_skill)  # Block this file operation on both POSIX and Windows.
+        rc, out, err = cl("alice", "notify", "off")
+        check("a Pi skill cleanup error does not leave the extension enabled", rc == 0
+              and "could not finish cleaning up the Pi skill" in err
+              and not os.path.exists(pi_extension) and not os.path.exists(pi_config), out + err)
+        os.rmdir(pi_skill)
         os.makedirs(os.path.dirname(pi_extension), exist_ok=True)
         with open(pi_extension, "w") as f:
             f.write("// my own extension\n")

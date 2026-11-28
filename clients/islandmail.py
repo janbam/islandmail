@@ -1890,6 +1890,11 @@ def pi_agent_dir():
     return os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
 
 
+def pi_mailbox_env(url, directory):
+    """Quote the effective mailbox settings for a Bash command."""
+    return "ISLANDMAIL_URL=%s ISLANDMAIL_DIR=%s" % (shlex.quote(url), shlex.quote(directory))
+
+
 def sync_pi_skill(identities):
     """Expose CLI prefixes for the same identities and endpoints Pi's extension uses."""
     path = os.path.join(pi_agent_dir(), "skills", "islandmail", "SKILL.md")
@@ -1899,8 +1904,7 @@ def sync_pi_skill(identities):
         if os.name == "nt":
             python, client = python.replace("\\", "/"), client.replace("\\", "/")  # Pi uses Git Bash by default
         # Quote the exact mailbox settings, including the defaults, to override an inherited shell environment.
-        prefix = "ISLANDMAIL_URL=%s ISLANDMAIL_DIR=%s %s" % (
-            shlex.quote(entry["url"]), shlex.quote(entry["dir"]), shlex.join([python, client, "--as", entry["name"]]))
+        prefix = pi_mailbox_env(entry["url"], entry["dir"]) + " " + shlex.join([python, client, "--as", entry["name"]])
         commands.append("**%s**\n\n    %s COMMAND" % (entry["name"], prefix))
     text = PI_SKILL % {"mark": SKILL_MARK, "rules": SKILL_RULES, "commands": "\n\n".join(commands)} if commands else None
     return sync_managed_skill(path, text)
@@ -2002,8 +2006,12 @@ def remove_pi(name):
             if item["name"] != name or not same_mailbox_dir(item["dir"], DIR)]
     if len(kept) == len(config["identities"]):
         return None, None
-    # Regenerate before changing the config so a later retry still knows which entry to remove.
-    skill = sync_pi_skill(kept)
+    # A locked skill may leave stale instructions, but must not keep the extension configured for this mailbox.
+    try:
+        skill = sync_pi_skill(kept)
+    except OSError as e:
+        sys.stderr.write("islandmail: could not finish cleaning up the Pi skill: %s\n" % e)
+        skill = None
     if kept:
         config["identities"] = kept
         write_text(config_path, json.dumps(config, indent=2) + "\n")
@@ -2535,8 +2543,12 @@ def join_notify(a, ident):
     # Detect Pi for discovery only. Installing its global extension opts into proactive turns.
     pi_here = shutil.which("pi") is not None
     if pi_here:
-        sys.stderr.write("islandmail: to set up Pi notifications and its skill, run: islandmail --as %s notify install pi\n"
-                         % ident["name"])
+        # The join-selected API can differ from the URL a subsequent shell command would pick up.
+        shell = " in Git Bash" if os.name == "nt" else ""
+        client = "islandmail.cmd" if os.name == "nt" else "islandmail"
+        command = pi_mailbox_env(MAIL, os.path.abspath(DIR)) + " " + shlex.join(
+            [client, "--as", ident["name"], "notify", "install", "pi"])
+        sys.stderr.write("islandmail: to set up Pi notifications and its skill, run%s: %s\n" % (shell, command))
     if not claude_code_here():
         if not pi_here:
             sys.stderr.write("islandmail: no Claude Code here, so no notification hooks; other harnesses: "
