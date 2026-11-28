@@ -1893,9 +1893,15 @@ def read_pi_config(path):
     if not isinstance(config, dict) or config.get("managedBy") != "islandmail" \
             or config.get("version") != 1 or not isinstance(identities, list):
         raise Fail("%s is not an Islandmail Pi notification config" % path)
-    if any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in identities):
+    if any(not isinstance(item, dict) or any(not isinstance(item.get(key), str) for key in ("name", "dir"))
+           for item in identities):
         raise Fail("%s has an invalid identities list" % path)
     return config
+
+
+def pi_mailbox_dir(path):
+    """Canonical identity directory used to match Pi entries across path spellings."""
+    return os.path.normcase(os.path.realpath(path))
 
 
 def install_pi(ident):
@@ -1914,7 +1920,13 @@ def install_pi(ident):
     config = read_pi_config(config_path)
     entry = {"name": ident["name"], "python": sys.executable, "client": os.path.abspath(__file__),
              "url": MAIL, "dir": os.path.abspath(DIR)}
-    identities = [item for item in config["identities"] if item.get("name") != ident["name"]]
+    identities = []
+    for item in config["identities"]:
+        if item["name"] != ident["name"]:
+            identities.append(item)
+        elif pi_mailbox_dir(item["dir"]) != pi_mailbox_dir(DIR):
+            raise Fail("Pi already has %s configured from %s; use that directory to run notify off first" %
+                       (ident["name"], item["dir"]))
     config["identities"] = sorted(identities + [entry], key=lambda item: item["name"])
     write_text(config_path, json.dumps(config, indent=2) + "\n")
     write_text(target, source)
@@ -1937,7 +1949,8 @@ def remove_pi(name):
         config = read_pi_config(config_path)
     except Fail as e:
         return "left Pi notifications alone: %s" % e
-    kept = [item for item in config["identities"] if item.get("name") != name]
+    kept = [item for item in config["identities"]
+            if item["name"] != name or pi_mailbox_dir(item["dir"]) != pi_mailbox_dir(DIR)]
     if len(kept) == len(config["identities"]):
         return None
     if kept:
@@ -1954,7 +1967,7 @@ def remove_pi(name):
     if not owned:
         os.unlink(config_path)
         return "removed %s from %s; left %s because Islandmail did not write it" % (name, config_path, target)
-    for path in (config_path, target):
+    for path in (target, config_path):
         try:
             os.unlink(path)
         except FileNotFoundError:
@@ -2012,20 +2025,24 @@ def cmd_notify_install(a):
 
 def cmd_notify_off(a):
     name = load_identity(a.as_, create=False)["name"]
+    # Existing sessions read this flag even if a harness configuration file cannot be removed.
+    state = notify_state()
+    state.setdefault("agents", {})[name] = {"off": True, "harnesses": []}
+    write_private(notify_state_path(), json.dumps(state, indent=1))
     path = claude_settings()
     try:
         s = read_settings(path)
         if strip_notify_hooks(s, name):
             write_text(path, json.dumps(s, indent=2) + "\n")
             print("removed %s's notification hooks from %s" % (name, path))
-    except Fail as x:
+    except (Fail, OSError) as x:
         sys.stderr.write("islandmail: left %s alone: %s\n" % (path, x))
-    pi_note = remove_pi(name)
-    if pi_note:
-        print(pi_note)
-    state = notify_state()
-    state.setdefault("agents", {})[name] = {"off": True, "harnesses": []}
-    write_private(notify_state_path(), json.dumps(state, indent=1))
+    try:
+        pi_note = remove_pi(name)
+        if pi_note:
+            print(pi_note)
+    except OSError as x:
+        sys.stderr.write("islandmail: could not finish cleaning up Pi notifications: %s\n" % x)
     try:
         note = sync_skill(state)
     except OSError as x:
@@ -2164,30 +2181,32 @@ def start_cursor(ident, name):
         return path, seq
 
 
+def notification_for(ident, message):
+    """Match the same incoming mail during stream wakeup and cursor claims."""
+    return message["sub"] != ident["sub"] and for_me(message, ident["name"])
+
+
 def notify_messages_after(ident, after):
-    """Read the next notification batch after a cursor without moving that cursor."""
+    """Find the next batch and the last inspected sequence the caller may commit."""
     msgs, last = [], after
-    while len(msgs) <= NOTIFY_MAX:
-        got = api(ident, "GET", "/api/messages?to_me=1&after=%d&limit=50" % last, timeout=10).get("messages") or []
-        if not got:
-            break
-        last = max(m["seq"] for m in got)
-        msgs += got
-        if len(got) < 50:
-            break
-    more = len(msgs) > NOTIFY_MAX
-    msgs = msgs[:NOTIFY_MAX]
-    commit = msgs[-1]["seq"] if more else last
-    return msgs, more, commit
+    while True:
+        # The API's to_me filter omits unaddressed room replies. Scan visible mail using the same rule as the stream.
+        page = api(ident, "GET", "/api/messages?after=%d&limit=50" % last, timeout=10)
+        for message in page["messages"]:
+            if notification_for(ident, message):
+                if len(msgs) == NOTIFY_MAX:
+                    return msgs, True, last
+                msgs.append(message)
+            last = message["seq"]
+        if not page["more"]:
+            return msgs, False, last
 
 
-def notify_claim(ident, path, seen=0):
-    # Under the lock: the mail for this identity after the cursor, oldest first; the cursor moves past it (and past
-    # SEEN, the newest message the caller's stream showed, so a message the query does not return is not seen again).
+def notify_claim(ident, path):
+    """Claim visible notifications once, in local sequence order, for a Claude hook."""
     with _CursorLock(path):
         after = read_cursor(path)
         msgs, more, last = notify_messages_after(ident, after)
-        last = max(last, seen) if not more else last
         if last > after:
             write_private(path, str(last))
         return msgs, more
@@ -2251,13 +2270,11 @@ def notify_metadata(ident, msgs, more, batch):
             "messages": items, "more": more}
 
 
-def bridge_deliver(ident, path, seen, incoming):
+def bridge_deliver(ident, path, incoming):
     """Offer one batch to Pi and commit its cursor only after the matching acknowledgement."""
     with _CursorLock(path):
         after = read_cursor(path)
         msgs, more, commit = notify_messages_after(ident, after)
-        if not more:
-            commit = max(commit, seen)
         if not msgs:
             if commit > after:
                 write_private(path, str(commit))
@@ -2311,16 +2328,15 @@ def notify_bridge(ident):
                 bridge_event("state", name, state="off")
             return
 
-        delay, pos, seen = 1, 0, 0
+        delay, pos = 1, 0
         while not incoming.stopped.is_set() and not notify_is_off(name):
             try:
                 path, _ = start_cursor(ident, "notify")
-                if not bridge_deliver(ident, path, seen, incoming):
+                if not bridge_deliver(ident, path, incoming):
                     if incoming.wait(delay):
                         return
                     delay = min(delay * 2, 60)
                     continue
-                seen = 0
                 pos = max(pos, read_cursor(path))
                 with open_stream(ident, pos, NOTIFY_RECHECK) as response:
                     delay = 1
@@ -2334,8 +2350,7 @@ def notify_bridge(ident):
                             bridge_event("state", name, state="off")
                             return
                         pos = max(pos, message_["seq"])
-                        if message_["from"] != name and for_me(message_, name):
-                            seen = message_["seq"]
+                        if notification_for(ident, message_):
                             incoming.wait(NOTIFY_BATCH_DELAY)
                             break
                     else:
@@ -2387,12 +2402,12 @@ def notify_wait(ident, session, deadline):
         except (OSError, IndexError):
             return True
 
-    delay, pos, seen = 1, 0, 0
+    delay, pos = 1, 0
     try:
         while time.time() < deadline and not superseded() and not notify_is_off(name):
             try:
                 path, _ = start_cursor(ident, "notify")
-                msgs, more = notify_claim(ident, path, seen)
+                msgs, more = notify_claim(ident, path)
                 if msgs:
                     sys.stderr.write(notify_text(ident, msgs, more) + "\n")
                     return 2
@@ -2403,8 +2418,7 @@ def notify_wait(ident, session, deadline):
                         if superseded() or notify_is_off(name) or time.time() >= deadline:
                             return 0
                         pos = max(pos, m["seq"])
-                        if m["from"] != name and for_me(m, name):
-                            seen = m["seq"]
+                        if notification_for(ident, m):
                             break  # claimed at the top of the loop
                     else:
                         time.sleep(1)  # the node ended the stream

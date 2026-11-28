@@ -19,7 +19,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, agent_token, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import RESULTS, Node, agent_token, check, free_port, run, work_directory, write_private_json  # noqa: E402
 
 # Claude Code runs hooks with Git Bash on Windows; a bare "bash" there is WSL's (System32 comes before PATH).
 BASH = shutil.which("bash") or "bash"
@@ -59,8 +59,8 @@ def main():
         env.pop(k, None)
     user_settings = os.path.join(claude, "settings.json")
 
-    def cl(who, *args, timeout=60, stdin=None):
-        p = subprocess.run([sys.executable, im, "--as", who, *args], env=env, capture_output=True, text=True,
+    def cl(who, *args, timeout=60, stdin=None, extra_env=None):
+        p = subprocess.run([sys.executable, im, "--as", who, *args], env={**env, **(extra_env or {})}, capture_output=True, text=True,
                            timeout=timeout, cwd=project, input=stdin)
         return p.returncode, p.stdout, p.stderr
 
@@ -248,6 +248,18 @@ def main():
               and open(pi_extension).readline().startswith("// islandmail: managed")
               and installed_config.get("identities", [{}])[0].get("name") == "alice"
               and installed_config["identities"][0].get("url") == env["ISLANDMAIL_URL"], out + err)
+
+        # Another client directory may contain an identity with the same name without owning this Pi entry.
+        other_client = os.path.join(work, "other-client")
+        write_private_json(os.path.join(other_client, "identities", "alice.json"),
+                           settings(os.path.join(client_dir, "identities", "alice.json")))
+        other_env = {"ISLANDMAIL_DIR": other_client, "CLAUDE_CONFIG_DIR": os.path.join(work, "other-claude")}
+        rc, out, err = cl("alice", "notify", "install", "pi", extra_env=other_env)
+        check("a same-name install from another mailbox leaves the original Pi entry", rc == 1
+              and "already has alice configured" in err and settings(pi_config) == installed_config, out + err)
+        rc, out, err = cl("alice", "notify", "off", extra_env=other_env)
+        check("an opt-out from another mailbox leaves the original Pi entry", rc == 0
+              and settings(pi_config) == installed_config, out + err)
         node_exe = shutil.which("node")
         if node_exe:
             source = open(pi_extension).read()
@@ -303,6 +315,24 @@ def main():
         check("acknowledged delivery advances to later mail", mid2 in json.dumps(delivered) and mid not in json.dumps(delivered),
               str(delivered)[:500])
 
+        # Room replies carry a quote and may address nobody. They still notify the quoted author.
+        created, _, room_error = cl("alice", "room", "new", "pi-replies", "s.peer")
+        posted, out, parent_error = cl("alice", "room", "send", "pi-replies", "original room message")
+        parent = re.search(r"posted ([a-z2-7]{8}) ", out)
+        if created == posted == 0 and parent:
+            parent_id = parent.group(1)
+            replied, out, reply_error = cl("s.peer", "room", "send", "alice/pi-replies", "direct reply in the room",
+                                           "--reply-to", parent_id)
+            room_reply = standby.event("mail", timeout=10)
+            check("Pi announces a direct room reply without an @mention or a body", replied == 0
+                  and any(m["reply_to_mine"] == parent_id and m["location"]["kind"] == "room"
+                          for m in room_reply.get("messages", []))
+                  and "direct reply in the room" not in json.dumps(room_reply), str(room_reply)[:500] + reply_error)
+            if room_reply.get("type") == "mail":
+                standby.ack(room_reply)
+        else:
+            check("the direct room reply fixture can be created", False, room_error + parent_error + out)
+
         # A second identity on the same host: its hooks join alice's; the skill names both.
         rc, out, err = cl("bob", "notify", "install")
         check("a second identity's install adds its own hooks and notes the first", rc == 0 and "alice also notify" in out
@@ -312,19 +342,30 @@ def main():
         check("bob's off keeps alice's hooks and the skill", rc == 0 and "**bob**" not in open(skill).read()
               and any("--as alice" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
 
+        # Block config cleanup and verify active notifications still stop before retrying cleanup.
+        saved_config = pi_config + ".saved"
+        os.replace(pi_config, saved_config)
+        os.mkdir(pi_config)
+        try:
+            rc, out, err = cl("alice", "notify", "off")
+            check("opt-out reports blocked Pi config cleanup", rc == 0 and "could not finish cleaning up Pi" in err, err)
+            send("after opting out")
+            stopped = standby.event("state", "off", timeout=20)
+            code, err = standby.close()
+            check("a running Pi bridge stops when config cleanup fails", stopped.get("state") == "off" and code == 0, err)
+        finally:
+            os.rmdir(pi_config)
+            os.replace(saved_config, pi_config)
+
         # Opt out: hooks go, other hooks stay, and a hook still configured somewhere stays silent.
-        rc, out, err = cl("alice", "notify", "off")
         s = settings(user_settings)
         check("notify off removes alice's hooks only", rc == 0 and not any("notify hook" in c for e in ("SessionStart", "Stop", "UserPromptSubmit")
                                                                            for c in hook_commands(s, e))
               and hook_commands(s, "Stop") == ["other-stop-hook"] and hook_commands(s, "PreToolUse") == ["guard"], json.dumps(s)[:300])
         check("notify off removes the skill it installed", not os.path.exists(skill) and skill in out, out)
+        rc, out, err = cl("alice", "notify", "off")
         check("notify off removes the managed Pi extension and config", not os.path.exists(pi_extension)
               and not os.path.exists(pi_config), out)
-        send("after opting out")
-        stopped = standby.event("state", "off", timeout=20)
-        code, err = standby.close()
-        check("a running Pi bridge reports off and exits after opt-out", stopped.get("state") == "off" and code == 0, err)
         rc, out, err = run_hook(cmd, "UserPromptSubmit")
         check("an opted-out prompt hook prints nothing", rc == 0 and out.strip() == "", out + err)
         rc, out, err = run_hook(cmd, "Stop", timeout=20)

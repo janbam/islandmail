@@ -205,7 +205,7 @@ function startBridge(
 
 	// One close path owns retries, warnings, and stale child cleanup.
 	let finished = false;
-	const finish = (error?: Error) => {
+	const finish = (error?: Error, code?: number | null) => {
 		if (finished) return;
 		finished = true;
 		lines.close();
@@ -213,6 +213,11 @@ function startBridge(
 		if (runtime.stopped || runtime.state === "off") return;
 		runtime.state = "offline";
 		updateStatus(ctx, runtimes);
+		// Argument parser failures cannot recover by restarting the same client, including after a downgrade.
+		if (code === 2) {
+			ctx.ui.notify(`Islandmail ${runtime.config.name}: the client rejected the Pi bridge. Use a Pi-capable Islandmail client or reinstall it and run notify off before downgrading.`, "warning");
+			return;
+		}
 		if (!runtime.warned && ctx.hasUI) {
 			const detail = error?.message || runtime.stderr.trim() || "bridge process stopped";
 			ctx.ui.notify(`Islandmail ${runtime.config.name}: ${detail}`, "warning");
@@ -223,7 +228,7 @@ function startBridge(
 		runtime.restart = setTimeout(() => startBridge(pi, ctx, runtime, runtimes, idOwners), wait);
 	};
 	child.once("error", finish);
-	child.once("close", () => finish());
+	child.once("close", (code) => finish(undefined, code));
 }
 
 /** Stop one bridge cleanly, then force it down if a broken child ignores EOF. */
