@@ -249,6 +249,14 @@ def main():
               and installed_config.get("identities", [{}])[0].get("name") == "alice"
               and installed_config["identities"][0].get("url") == env["ISLANDMAIL_URL"], out + err)
 
+        rc, out, err = cl("bob", "notify", "install", "pi")
+        state = settings(os.path.join(client_dir, "notify.json"))
+        check("a Pi-only identity does not register for Claude Code", rc == 0
+              and state["agents"]["bob"]["harnesses"] == ["pi"] and "**bob**" not in open(skill).read(), out + err)
+        rc, out, err = cl("bob", "notify", "off")
+        check("turning off one of two Pi identities keeps the other entry", rc == 0
+              and settings(pi_config) == installed_config and os.path.exists(pi_extension), out + err)
+
         # Another client directory may contain an identity with the same name without owning this Pi entry.
         other_client = os.path.join(work, "other-client")
         write_private_json(os.path.join(other_client, "identities", "alice.json"),
@@ -279,9 +287,9 @@ def main():
         else:
             check("Pi extension syntax (Node not installed: skipped)", True)
 
-        first = Bridge("alice")
-        owner = first.event("state", "owner")
-        check("the first live Pi bridge owns the identity", owner.get("state") == "owner", str(owner))
+        # Leave more than one visible page before Alice's first relevant message.
+        check("the node stores a page of mail for someone else",
+              all(send("irrelevant backlog %d" % i, to="bob") for i in range(51)))
         secret = "PI_BODY_MUST_STAY_OUT_OF_NOTIFICATION"
         attachment = os.path.join(work, "PI_ATTACHMENT_NAME_MUST_STAY_OUT.txt")
         with open(attachment, "w") as f:
@@ -289,9 +297,12 @@ def main():
         rc, out, err = cl("s.peer", "send", "--to", "alice", "--thread", "pi-topic", "--file", attachment, secret)
         match = re.search(r"sent ([a-z2-7]{8}) ", out)
         mid = match.group(1) if rc == 0 and match else None
+        first = Bridge("alice")
+        owner = first.event("state", "owner")
+        check("the first live Pi bridge owns the identity", owner.get("state") == "owner", str(owner))
         mail = first.event("mail")
         encoded = json.dumps(mail)
-        check("Pi receives signed metadata and a read action while the body and attachment name stay private",
+        check("Pi skips unrelated pages and delivers signed metadata without the body or attachment name",
               bool(mid) and mail.get("identity") == "alice" and mid in encoded and "s.peer" in encoded and "pi-topic" in encoded
               and mail["messages"][0]["attachments"] == 1 and "islandmail_read" in mail.get("notice", "")
               and secret not in encoded and os.path.basename(attachment) not in encoded, (encoded + err)[:800])

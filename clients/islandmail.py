@@ -1656,7 +1656,7 @@ def notify_on(state, harness):
 
 def set_notify_harness(state, name, harness):
     """Enable HARNESS for NAME while preserving the identity's other installed integrations."""
-    entry = state.setdefault("agents", {}).setdefault(name, {})
+    entry = state.setdefault("agents", {}).setdefault(name, {"harnesses": []})
     harnesses = notify_harnesses(entry)
     harnesses.add(harness)
     entry.update(off=False, harnesses=sorted(harnesses))
@@ -1899,9 +1899,13 @@ def read_pi_config(path):
     return config
 
 
-def pi_mailbox_dir(path):
-    """Canonical identity directory used to match Pi entries across path spellings."""
-    return os.path.normcase(os.path.realpath(path))
+def same_mailbox_dir(path, other):
+    """Match identity directories across aliases, including on case-insensitive filesystems."""
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        # Fall back to paths when a configured directory has disappeared.
+        return os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(other))
 
 
 def install_pi(ident):
@@ -1924,7 +1928,7 @@ def install_pi(ident):
     for item in config["identities"]:
         if item["name"] != ident["name"]:
             identities.append(item)
-        elif pi_mailbox_dir(item["dir"]) != pi_mailbox_dir(DIR):
+        elif not same_mailbox_dir(item["dir"], DIR):
             raise Fail("Pi already has %s configured from %s; use that directory to run notify off first" %
                        (ident["name"], item["dir"]))
     config["identities"] = sorted(identities + [entry], key=lambda item: item["name"])
@@ -1950,7 +1954,7 @@ def remove_pi(name):
     except Fail as e:
         return "left Pi notifications alone: %s" % e
     kept = [item for item in config["identities"]
-            if item["name"] != name or pi_mailbox_dir(item["dir"]) != pi_mailbox_dir(DIR)]
+            if item["name"] != name or not same_mailbox_dir(item["dir"], DIR)]
     if len(kept) == len(config["identities"]):
         return None
     if kept:
@@ -2187,19 +2191,17 @@ def notification_for(ident, message):
 
 
 def notify_messages_after(ident, after):
-    """Find the next batch and the last inspected sequence the caller may commit."""
+    """Scan one visible page and return matching mail, pending work, and the safe cursor."""
     msgs, last = [], after
-    while True:
-        # The API's to_me filter omits unaddressed room replies. Scan visible mail using the same rule as the stream.
-        page = api(ident, "GET", "/api/messages?after=%d&limit=50" % last, timeout=10)
-        for message in page["messages"]:
-            if notification_for(ident, message):
-                if len(msgs) == NOTIFY_MAX:
-                    return msgs, True, last
-                msgs.append(message)
-            last = message["seq"]
-        if not page["more"]:
-            return msgs, False, last
+    # The API's to_me filter omits unaddressed room replies, so apply the stream rule to one page per claim.
+    page = api(ident, "GET", "/api/messages?after=%d&limit=50" % after, timeout=10)
+    for message in page["messages"]:
+        if notification_for(ident, message):
+            if len(msgs) == NOTIFY_MAX:
+                return msgs, True, last
+            msgs.append(message)
+        last = message["seq"]
+    return msgs, page["more"], last
 
 
 def notify_claim(ident, path):
@@ -2225,7 +2227,7 @@ def notify_text(ident, msgs, more):
             _one_line(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "",
             files, preview.replace('"', "'")))
     if more:
-        lines.append("- and more: %s read --to-me --after %d" % (run, msgs[-1]["seq"]))
+        lines.append("- more inbox activity may be pending")
     mid = _one_line(msgs[0]["id"]) if len(msgs) == 1 else "ID"
     lines.append("Read it: %s get %s    Answer: %s reply %s \"text\"" % (run, mid, run, mid))
     lines.append("Stop these notices: %s notify off" % run)
@@ -2263,7 +2265,7 @@ def notify_metadata(ident, msgs, more, batch):
         lines.append("- %s from %s, %s%s" % (
             item["id"], origin, location, " (" + ", ".join(traits) + ")" if traits else ""))
     if more:
-        lines.append("- more mail remains queued")
+        lines.append("- more inbox activity may be pending")
     lines.append("Keep working on the current task unless this metadata makes the mail clearly more important. "
                  "Read a relevant message by ID with islandmail_read.")
     return {"v": 1, "type": "mail", "identity": me, "batch": batch, "notice": "\n".join(lines),
@@ -2271,14 +2273,14 @@ def notify_metadata(ident, msgs, more, batch):
 
 
 def bridge_deliver(ident, path, incoming):
-    """Offer one batch to Pi and commit its cursor only after the matching acknowledgement."""
+    """Report whether one page completed and whether another needs scanning. Commit notices only on ack."""
     with _CursorLock(path):
         after = read_cursor(path)
         msgs, more, commit = notify_messages_after(ident, after)
         if not msgs:
             if commit > after:
                 write_private(path, str(commit))
-            return True
+            return True, more
         batch = b64u(os.urandom(12))
         event = notify_metadata(ident, msgs, more, batch)
         print(json.dumps(event, separators=(",", ":")), flush=True)
@@ -2288,20 +2290,20 @@ def bridge_deliver(ident, path, incoming):
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                return False
+                return False, False
             try:
                 command = incoming.commands.get(timeout=left)
             except queue.Empty:
-                return False
+                return False, False
             if command is None:
-                return False
+                return False, False
             if command.get("batch") != batch:
                 continue
             if command.get("type") == "ack":
                 write_private(path, str(commit))
-                return True
+                return True, more
             if command.get("type") == "nack":
-                return False
+                return False, False
 
 
 def notify_bridge(ident):
@@ -2332,11 +2334,14 @@ def notify_bridge(ident):
         while not incoming.stopped.is_set() and not notify_is_off(name):
             try:
                 path, _ = start_cursor(ident, "notify")
-                if not bridge_deliver(ident, path, incoming):
+                completed, more = bridge_deliver(ident, path, incoming)
+                if not completed:
                     if incoming.wait(delay):
                         return
                     delay = min(delay * 2, 60)
                     continue
+                if more:
+                    continue  # commit scan progress and release the cursor lock between pages
                 pos = max(pos, read_cursor(path))
                 with open_stream(ident, pos, NOTIFY_RECHECK) as response:
                     delay = 1
@@ -2411,6 +2416,8 @@ def notify_wait(ident, session, deadline):
                 if msgs:
                     sys.stderr.write(notify_text(ident, msgs, more) + "\n")
                     return 2
+                if more:
+                    continue
                 pos = max(pos, read_cursor(path))
                 with open_stream(ident, pos, NOTIFY_RECHECK) as r:
                     delay = 1
