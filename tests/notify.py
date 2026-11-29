@@ -57,6 +57,8 @@ def main():
                CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=pi_home)
     for k in ("CLAUDECODE",):
         env.pop(k, None)
+    # An installed islandmail on PATH would change the generated Pi skill; the tests choose when it is there.
+    env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep) if not shutil.which("islandmail", path=d))
     user_settings = os.path.join(claude, "settings.json")
 
     def cl(who, *args, timeout=60, stdin=None, extra_env=None):
@@ -262,6 +264,23 @@ def main():
         proc = subprocess.run([BASH, "-c", prefix + " whoami"], env=run_env, capture_output=True, text=True, timeout=15)
         check("the Pi skill prefix uses the configured identity and node over shell defaults",
               proc.returncode == 0 and "alice" in proc.stdout and env["ISLANDMAIL_URL"] in proc.stdout, proc.stdout + proc.stderr)
+        if os.name != "nt":
+            # With islandmail on PATH, the skill runs it by name instead of the interpreter and client path.
+            fake_bin = os.path.join(work, "fake-bin")
+            os.makedirs(fake_bin)
+            with open(os.path.join(fake_bin, "islandmail"), "w") as f:
+                f.write("#!/bin/sh\nexec %s %s \"$@\"\n" % (shlex.quote(sys.executable), shlex.quote(im)))
+            os.chmod(os.path.join(fake_bin, "islandmail"), 0o755)
+            path_env = {"PATH": fake_bin + os.pathsep + env["PATH"]}
+            rc, out, err = cl("alice", "notify", "install", "pi", extra_env=path_env)
+            with open(pi_skill, encoding="utf-8") as f:
+                named = next((line.strip() for line in f if line.endswith(" COMMAND\n")), "")
+            proc = subprocess.run([BASH, "-c", named[:-len(" COMMAND")] + " whoami"], env={**run_env, **path_env},
+                                  capture_output=True, text=True, timeout=15)
+            check("with islandmail on PATH the Pi skill runs it by name for the configured identity", rc == 0
+                  and named.endswith(" islandmail --as alice COMMAND") and proc.returncode == 0 and "alice" in proc.stdout,
+                  named + out + err + proc.stderr)
+            cl("alice", "notify", "install", "pi")  # back to the path-free skill the later checks compare against
 
         rc, out, err = cl("bob", "notify", "install", "pi")
         state = settings(os.path.join(client_dir, "notify.json"))
