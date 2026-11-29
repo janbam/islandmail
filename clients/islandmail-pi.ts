@@ -113,7 +113,6 @@ function renderNotice(mailbox: string, messages: MailMetadata[], more: boolean):
 		lines.push(`- ${id} from ${sender.name} [${sender.sub}]${host}, ${location.kind} "${location.label}"${suffix}`);
 	}
 	if (more) lines.push("- more inbox activity may be pending");
-	lines.push("Continue your task unless this looks more important. Read with islandmail_read, answer with islandmail_reply.");
 	return lines.join("\n");
 }
 
@@ -269,7 +268,7 @@ function registerTools(pi: ExtensionAPI, mailbox: Mailbox): void {
 	pi.registerTool({
 		name: "islandmail_send",
 		label: "Send Islandmail",
-		description: "Start new private mail. Only the recipients, their home nodes, and you can read it.",
+		description: `Start new private mail as ${mailbox.name}. Only the recipients, their home nodes, and you can read it.`,
 		promptSnippet: `Send new Islandmail as ${mailbox.name}`,
 		parameters: Type.Object(
 			{

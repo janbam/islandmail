@@ -132,6 +132,8 @@ const meta = (id) => ({ id, seq: 1, sender: { name: "alice", sub: "agent:alice",
 	const acks = await until(() => { const r = entries().filter((e) => e.reply); return r.length >= 3 && r; });
 	const notices = pi.sent.map(({ message }) => message.content);
 	check("the selected mailbox registers read, reply and send", ["islandmail_read", "islandmail_reply", "islandmail_send"].every((n) => pi.tools.has(n)));
+	// Codemode shows the description, not the prompt snippet, so the sender identity must live there.
+	check("the send description names the sending mailbox", pi.tools.get("islandmail_send")?.description.includes("as bob"), pi.tools.get("islandmail_send")?.description);
 	check("the bridge runs as the selected mailbox", entries()[0]?.args?.join(" ") === "--as bob notify bridge", JSON.stringify(entries()[0]));
 	check("every batch is acknowledged, including the full repeat", Array.isArray(acks) && acks.every((e) => e.reply.type === "ack")
 		&& acks.map((e) => e.reply.batch).join() === "b0,b1,b2", JSON.stringify(acks));
