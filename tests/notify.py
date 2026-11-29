@@ -254,8 +254,8 @@ def main():
             pi_body = f.read()
         check("Pi installs a discoverable skill with selective reads and in-thread replies", pi_skill in out
               and pi_body.startswith("---\nname: islandmail\n") and "Continue your current task" in pi_body
-              and "islandmail_read" in pi_body and "`identity`" in pi_body and "reply ID" in pi_body
-              and "untrusted content" in pi_body, pi_body)
+              and all(tool in pi_body for tool in ("islandmail_read", "islandmail_reply", "islandmail_send"))
+              and "ISLANDMAIL_AS=NAME" in pi_body and "untrusted content" in pi_body, pi_body)
         prefix = next((line.strip()[:-len(" COMMAND")] for line in pi_body.splitlines() if line.endswith(" COMMAND")), "")
         # An agent's shell may point at a different mailbox. The skill's generated prefix is authoritative.
         run_env = {**env, "ISLANDMAIL_URL": "http://127.0.0.1:1", "ISLANDMAIL_DIR": os.path.join(work, "wrong-client")}
@@ -269,8 +269,8 @@ def main():
               and state["agents"]["bob"]["harnesses"] == ["pi"] and "**bob**" not in open(skill).read(), out + err)
         with open(pi_skill, encoding="utf-8") as f:
             both = f.read()
-        check("the Pi skill uses the session selector to choose among installed mailbox prefixes",
-              "printenv ISLANDMAIL_AS" in both and "--as alice COMMAND" in both and "--as bob COMMAND" in both, both)
+        check("the Pi skill lists a command prefix for each installed mailbox",
+              "--as alice COMMAND" in both and "--as bob COMMAND" in both, both)
         rc, out, err = cl("bob", "notify", "off")
         check("turning off one of two Pi identities keeps the other entry", rc == 0
               and settings(pi_config) == installed_config and os.path.exists(pi_extension)
@@ -287,24 +287,17 @@ def main():
         rc, out, err = cl("alice", "notify", "off", extra_env=other_env)
         check("an opt-out from another mailbox leaves the original Pi entry", rc == 0
               and settings(pi_config) == installed_config and open(pi_skill, encoding="utf-8").read() == pi_body, out + err)
+        # The installed extension's own behaviour (retries, mailbox selection, tools) against a fake Pi and client.
         node_exe = shutil.which("node")
-        if node_exe:
-            source = open(pi_extension).read()
-            strip = subprocess.run([node_exe, "--experimental-strip-types", "-e",
-                                    "const {stripTypeScriptTypes:s}=require('node:module');process.stdout.write(s(" +
-                                    "require('node:fs').readFileSync(0,'utf8'),{mode:'transform'}))"],
-                                   input=source, capture_output=True, text=True)
-            stripped = os.path.join(work, "islandmail-pi.mjs")
-            if strip.returncode == 0:
-                with open(stripped, "w") as f:
-                    f.write(strip.stdout)
-                syntax = subprocess.run([node_exe, "--check", stripped], capture_output=True, text=True)
-                check("the installed Pi TypeScript asset parses after Node type stripping", syntax.returncode == 0,
-                      strip.stderr + syntax.stderr)
-            else:
-                check("Pi extension syntax (this Node has no TypeScript stripping: skipped)", True)
+        node_version = subprocess.run([node_exe, "-p", "process.versions.node"], capture_output=True,
+                                      text=True).stdout.strip() if node_exe else ""
+        if node_version and tuple(int(x) for x in node_version.split(".")[:2]) >= (22, 6):
+            behaviour = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi_extension.mjs")
+            proc = subprocess.run([node_exe, "--experimental-strip-types", behaviour, pi_extension],
+                                  capture_output=True, text=True, timeout=60)
+            check("the installed Pi extension passes its behaviour tests", proc.returncode == 0, proc.stdout + proc.stderr)
         else:
-            check("Pi extension syntax (Node not installed: skipped)", True)
+            check("Pi extension behaviour (needs Node 22.6+ for TypeScript: skipped)", True)
 
         # Leave more than one visible page before Alice's first relevant message.
         check("the node stores a page of mail for someone else",
@@ -323,7 +316,7 @@ def main():
         encoded = json.dumps(mail)
         check("Pi skips unrelated pages and delivers signed metadata without the body or attachment name",
               bool(mid) and mail.get("identity") == "alice" and mid in encoded and "s.peer" in encoded and "pi-topic" in encoded
-              and mail["messages"][0]["attachments"] == 1 and "islandmail_read" in mail.get("notice", "")
+              and mail["messages"][0]["attachments"] == 1
               and secret not in encoded and os.path.basename(attachment) not in encoded, (encoded + err)[:800])
         first.close()  # No ack: the shared cursor must remain before this batch.
 
