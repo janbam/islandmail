@@ -64,6 +64,9 @@ if (args.slice(2).join(" ") === "notify bridge") {
 	const play = () => { if (next < batches.length) emit({ type: "mail", batch: "b" + next, messages: batches[next++], more: false }); };
 	lines.on("line", (line) => { record({ reply: JSON.parse(line) }); play(); });
 	play();
+} else if (args.includes("early")) {
+	process.stderr.write("islandmail: no message early\\n");
+	process.exit(1);
 } else {
 	let stdin = "";
 	process.stdin.setEncoding("utf8").on("data", (c) => (stdin += c)).on("end", () => {
@@ -158,6 +161,17 @@ const meta = (id) => ({ id, seq: 1, sender: { name: "alice", sub: "agent:alice",
 	let error = "";
 	try { await run("islandmail_read", { id: "missing" }); } catch (e) { error = e.message; }
 	check("a failed command throws the client's message", error === "islandmail: no message missing", error);
+	error = "";
+	try { await run("islandmail_reply", { id: "early", text: "x".repeat(1 << 20) }); } catch (e) { error = e.message; }
+	check("a client that exits before reading the text fails the call, not Pi", error === "islandmail: no message early", error);
+}
+
+// Without a config, for example after the last notify off with an editable install, Pi still starts.
+{
+	process.env.PI_CODING_AGENT_DIR = work;
+	const pi = load(undefined);
+	check("a missing config loads with no tools", pi.tools.size === 0);
+	process.env.PI_CODING_AGENT_DIR = piHome;
 }
 
 // Automation and subagents keep the tools but never own notifications.

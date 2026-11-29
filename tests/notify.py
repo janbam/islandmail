@@ -338,6 +338,19 @@ def main():
         check("acknowledged delivery advances to later mail", mid2 in json.dumps(delivered) and mid not in json.dumps(delivered),
               str(delivered)[:500])
 
+        # The Pi tools' exact argument shapes against the real parser, with UTF-8 text on stdin as Node writes it.
+        def utf8(*args, stdin=""):
+            p = subprocess.run([sys.executable, im, "--as", "alice", *args], env=env, capture_output=True, cwd=project,
+                               input=stdin.encode("utf-8"), timeout=60)
+            return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
+        body = 'tool text "ä — ö" --dm'
+        replied = utf8("reply", "--", mid2 or "", "-", stdin=body)
+        sent = utf8("send", "--to=s.peer", "--thread=pi-tools", "--", "-", stdin=body)
+        ids = re.findall(r"(?:replied|sent) ([a-z2-7]{8}) ", replied[1] + sent[1])
+        shown = [utf8("get", "--", i)[1] for i in ids]
+        check("Pi reply and send calls deliver UTF-8 stdin text intact", replied[0] == sent[0] == 0 and len(ids) == 2
+              and all("> " + body in text for text in shown), repr((replied, sent, shown))[:800])
+
         # Room replies carry a quote and may address nobody. They still notify the quoted author.
         created, _, room_error = cl("alice", "room", "new", "pi-replies", "s.peer")
         posted, out, parent_error = cl("alice", "room", "send", "pi-replies", "original room message")

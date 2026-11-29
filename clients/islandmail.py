@@ -2550,8 +2550,8 @@ def join_notify(a, ident):
 
 def main():
     global MAIL
-    # Output is UTF-8 everywhere (room views use · and ↳); a Windows pipe would otherwise be cp1252 and fail.
-    for stream in (sys.stdout, sys.stderr):
+    # Pipes are UTF-8 everywhere (room views use · and ↳; Pi's tools pipe message text in); Windows would use cp1252.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

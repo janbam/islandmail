@@ -36,10 +36,20 @@ type BridgeEvent =
 	| { v: 1; type: "state"; state: "owner" | "standby" | "offline" | "off"; detail?: string }
 	| { v: 1; type: "mail"; batch: string; messages: MailMetadata[]; more: boolean };
 
-/** Read the installer-owned configuration from Pi's extension directory, wherever this file was loaded from. */
+/**
+ * Read the installer-owned configuration from Pi's extension directory, wherever this file was loaded from.
+ * A missing config means no mailboxes, so an editable install survives the last `notify off`.
+ */
 function readMailboxes(): Mailbox[] {
 	const path = join(getAgentDir(), "extensions", "islandmail.config.json");
-	const config = JSON.parse(readFileSync(path, "utf8"));
+	let raw: string;
+	try {
+		raw = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	const config = JSON.parse(raw);
 	if (config?.managedBy !== "islandmail" || config.version !== 1 || !Array.isArray(config.identities)) {
 		throw new Error(`${path} is not an Islandmail Pi notification config`);
 	}
@@ -76,8 +86,12 @@ async function runClient(mailbox: Mailbox, args: string[], input: string | undef
 		let stderr = "";
 		child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
 		child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-		// Text travels on stdin so no shell or argument parser ever interprets it.
-		if (input !== undefined) child.stdin.end(input);
+		// Text travels on stdin so no shell or argument parser ever interprets it. A client that exits before reading
+		// it breaks the pipe; the close handler reports that failure, so the stream error must not crash Pi.
+		if (input !== undefined) {
+			child.stdin.on("error", () => {});
+			child.stdin.end(input);
+		}
 		child.once("error", (error) => reject(signal?.aborted ? new Error("Islandmail command cancelled") : error));
 		child.once("close", (code) => {
 			if (signal?.aborted) reject(new Error("Islandmail command cancelled"));
