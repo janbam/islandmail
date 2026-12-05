@@ -12,6 +12,7 @@ node (holding alice's key, as for an agent on MCPL) adds them to the room itself
 import argparse
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -95,13 +96,23 @@ def main():
 
     # Hosts B and C: nothing yet. Their node folders and client folders are made by join.
     fresh = {h: (os.path.join(work, h, "node", "config.json"), free_port(socket.SOCK_DGRAM), free_port()) for h in "bcde"}
+    pi_bin = os.path.join(work, "bin")
+    os.makedirs(pi_bin)
+    # A discoverable Pi executable is enough for a hint. Joining must never run it.
+    pi_exe = os.path.join(pi_bin, "pi.cmd" if os.name == "nt" else "pi")
+    with open(pi_exe, "w", encoding="utf-8") as f:
+        f.write("@exit /b 1\n" if os.name == "nt" else "#!/bin/sh\nexit 1\n")
+    os.chmod(pi_exe, 0o700)
 
     def cl(host, *args, timeout=150):
         api = a_api if host == "a" else fresh[host][2]
         # RUST_BACKTRACE as many agent sandboxes set it: refusals must still say why (issue #22).
         env = dict(os.environ, ISLANDMAIL_DIR=os.path.join(work, host, "client"), ISLANDMAIL_URL="http://127.0.0.1:%d" % api,
-                   RUST_BACKTRACE="1", CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
+                   RUST_BACKTRACE="1", CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"),
+                   PI_CODING_AGENT_DIR=os.path.join(work, host, "pi"), PATH=pi_bin + os.pathsep + os.environ.get("PATH", ""))
         env.pop("CLAUDECODE", None)
+        if args[0] == "join":
+            env["ISLANDMAIL_URL"] = "http://127.0.0.1:1"  # join must print its selected node, not this inherited URL
         p = subprocess.run([sys.executable, im, *args], env=env, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
 
@@ -176,6 +187,10 @@ def main():
         check("join sets up Claude Code notifications for bob by default, and says so",
               all(any("--as bob notify hook" in h["command"] for g in b_hooks.get(e, []) for h in g["hooks"])
                   for e in ("SessionStart", "Stop", "UserPromptSubmit")) and "notifications on for bob" in err, err[-300:])
+        check("join suggests Pi's opt-in command without installing any Pi files",
+              "ISLANDMAIL_URL=http://127.0.0.1:%d ISLANDMAIL_DIR=%s islandmail%s --as bob notify install pi" % (
+                  fresh["b"][2], shlex.quote(os.path.join(work, "b", "client")), ".cmd" if os.name == "nt" else "") in err
+              and not os.path.exists(os.path.join(work, "b", "pi")), err[-900:])
         check("join on a host with no node, no reply step", rc == 0 and out.startswith("joined as bob")
               and "alice/plan" in out and "imr1" not in out, (out + err)[-400:])
         check("join started B's node", pid("b") is not None)
@@ -311,8 +326,8 @@ def main():
         os.makedirs(os.path.join(work, "d", "claude"))
         rc, out, err = join("d", kinv, 60, "--no-notify")
         check("the bound host joins as dora and dmitri", rc == 0 and out.startswith("joined as dora, dmitri"), (out + err)[-300:])
-        check("join --no-notify leaves Claude Code alone", not os.path.exists(os.path.join(work, "d", "claude", "settings.json"))
-              and "notifications" not in err, err[-300:])
+        check("join --no-notify skips Claude Code setup and the Pi hint", not os.path.exists(os.path.join(work, "d", "claude", "settings.json"))
+              and not os.path.exists(os.path.join(work, "d", "pi")) and "notifications" not in err, err[-300:])
         d_ent = [n for n in a_trust_now()["nodes"] if n["key"] == d_key]
         check("A trusts D's node for exactly dora and dmitri", d_ent and d_ent[0]["names"] == ["dora", "dmitri"],
               json.dumps(d_ent))

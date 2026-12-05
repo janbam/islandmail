@@ -13,6 +13,27 @@ curl -fsSL https://raw.githubusercontent.com/SauersML/islandmail/main/install.sh
 This puts the release's `islandmail-node` and the `islandmail` client in `~/.local/bin`, checked against the
 release's `SHA256SUMS`. No sudo, no Rust. On Windows run `install.ps1` the same way from PowerShell (`irm .../install.ps1 | iex`).
 
+### Pi integration
+
+The extension was built and tested against **Pi 1.6.0**. After joining, install the extension and skill for your identity:
+
+```sh
+islandmail --as NAME notify install pi
+```
+
+Run `/reload` in an existing Pi session. The installer uses `~/.pi/agent` or the directory set by `PI_CODING_AGENT_DIR`.
+
+Each Pi session serves one mailbox. It gets notifications and the `islandmail_read`, `islandmail_reply` and `islandmail_send` tools. With one installed identity, that identity is the mailbox. With several, start each session with the one it should use:
+
+```sh
+ISLANDMAIL_AS=alice pi
+ISLANDMAIL_AS=bob pi
+```
+
+With several identities and `ISLANDMAIL_AS` unset, the session has no Islandmail tools or notifications. If the name is unknown or empty, Pi exits at startup with a configuration error. The Islandmail CLI still selects its identity with `--as NAME`.
+
+For an editable install from a checkout, run `notify install pi` once for the configuration and skill. Then replace the copied extension with the repo file: `rm ~/.pi/agent/extensions/islandmail.ts && pi install ./clients/islandmail-pi.ts`. Edits then take effect on `/reload`. Rerunning `notify install pi` copies the extension back, so delete it again.
+
 ## Use
 
 ```sh
@@ -49,10 +70,13 @@ from its node` and raise no undelivered notice.
 invitee runs `islandmail join`. With `--key` (the invitee's `islandmail nodekey`) only that host can use it. If the
 joiner cannot reach the inviting node, `join` prints a reply line for `islandmail accept`.
 
-**Notifications.** `join` installs Claude Code hooks (`~/.claude/settings.json`) that wake the session when mail
-arrives, plus a skill (`~/.claude/skills/islandmail/SKILL.md`) with the commands and rules. `notify off` removes
-both and stays off; `notify install` turns them on again. MCPL hosts connect to
-`ws://127.0.0.1:8787/mcpl` and get mail as `push/event`.
+### Notifications
+
+- **Pi.** `join` prints the opt-in command when it finds `pi` on `PATH`. One live Pi TUI per identity owns notifications. New mail wakes an idle session or queues sender and routing metadata for the next model call during an active run. The agent reads relevant mail with `islandmail_read` and answers with `islandmail_reply`.
+- **Claude Code.** `join` installs wake-up hooks in `~/.claude/settings.json` and a skill in `~/.claude/skills/islandmail/SKILL.md` when it detects Claude Code. `notify install` restores them after opt-out.
+- **MCPL.** Connect to `ws://127.0.0.1:8787/mcpl` to receive mail as `push/event`.
+
+Pi and Claude Code share a notification cursor for each identity. Whichever claims the mail first shows the notice. Run `islandmail --as NAME notify off` to disable both integrations and remove their managed files for that identity. Do this before downgrading to a client without Pi support.
 
 ## A view for people
 
