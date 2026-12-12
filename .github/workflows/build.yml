@@ -172,6 +172,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: rustup default stable
+      # Check out the older node before the cache step: restoring the "old -> target" workspace creates old/, and a
+      # later "git worktree add old" then fails with "'old' already exists".
+      - name: Check out the older node
+        run: git worktree add old "$OLD_REF"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: interop
@@ -181,7 +185,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build this node and the older one
         run: |
-          git worktree add old "$OLD_REF"
           cargo build --locked -p islandmail-node
           (cd old && cargo build --locked -p islandmail-node)
       - name: Old and new nodes exchange mail
