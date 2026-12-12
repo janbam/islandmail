@@ -17,7 +17,7 @@ $Repo = "SauersML/islandmail"
 $BinDir = Join-Path $HOME ".local\bin"
 $Share = Join-Path $HOME ".local\share\islandmail"
 $NodeAsset = "islandmail-node-x86_64-windows.exe"  # Windows on Arm runs it under x64 emulation
-$Files = @($NodeAsset, "islandmail.py", "requirements.txt", "SHA256SUMS")
+$Files = @($NodeAsset, "islandmail.py", "requirements.txt")
 
 function Die([string]$msg) { Write-Host "islandmail install: $msg" -ForegroundColor Red; throw "islandmail install: $msg" }
 # A native command's exit code, its output dropped. Windows PowerShell turns native stderr into errors, which
@@ -36,11 +36,9 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("islandmail-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     if ($From) {
-        foreach ($f in $Files) {
-            if (-not (Test-Path (Join-Path $From $f))) { Die "$From has no $f" }
-            Copy-Item (Join-Path $From $f) (Join-Path $tmp $f)
-        }
         Write-Host "Installing islandmail (x86_64-windows) from $From"
+        if (-not (Test-Path (Join-Path $From "SHA256SUMS"))) { Die "$From has no SHA256SUMS" }
+        Copy-Item (Join-Path $From "SHA256SUMS") (Join-Path $tmp "SHA256SUMS")
     } else {
         if (-not $Tag) {
             # The latest full release if it has the Windows binary, else the newest release (prereleases included).
@@ -55,9 +53,8 @@ try {
             $Tag = $rel.tag_name
         }
         Write-Host "Installing islandmail $Tag (x86_64-windows)"
-        foreach ($f in $Files) {
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "https://github.com/$Repo/releases/download/$Tag/$f" -OutFile (Join-Path $tmp $f)
-        }
+        $base = "https://github.com/$Repo/releases/download/$Tag"
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 "$base/SHA256SUMS" -OutFile (Join-Path $tmp "SHA256SUMS")
     }
 
     # Every file against SHA256SUMS.
@@ -66,9 +63,18 @@ try {
         $parts = $line -split '\s+\*?', 2
         if ($parts.Count -eq 2) { $sums[$parts[1].Trim()] = $parts[0].ToLower() }
     }
-    foreach ($f in @($NodeAsset, "islandmail.py", "requirements.txt")) {
+    # Release manifests predating Pi support list only the original client files.
+    if ($sums.ContainsKey("islandmail-pi.ts")) { $Files += "islandmail-pi.ts" }
+    foreach ($f in $Files) {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
-        $got = (Get-FileHash -Algorithm SHA256 (Join-Path $tmp $f)).Hash.ToLower()
+        $file = Join-Path $tmp $f
+        if ($From) {
+            if (-not (Test-Path (Join-Path $From $f))) { Die "$From has no $f" }
+            Copy-Item (Join-Path $From $f) $file
+        } else {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 "$base/$f" -OutFile $file
+        }
+        $got = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
         if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
     }
     Write-Host "  checksums match SHA256SUMS"
@@ -80,7 +86,7 @@ try {
     if (Test-Path $old) { Remove-Item -Force $old -ErrorAction SilentlyContinue }
     if (Test-Path $node) { Move-Item -Force $node $old }
     Copy-Item (Join-Path $tmp $NodeAsset) $node
-    Copy-Item (Join-Path $tmp "islandmail.py"), (Join-Path $tmp "requirements.txt") $Share -Force
+    foreach ($f in ($Files | Select-Object -Skip 1)) { Copy-Item (Join-Path $tmp $f) $Share -Force }
 
     # The client's private Python environment (uv when present: much faster than venv + pip).
     $venv = Join-Path $Share "venv"

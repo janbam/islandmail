@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Notifications in the agent's harness: `notify install` (Claude Code hooks in a throwaway settings file), the hooks
-themselves run as Claude Code runs them (event JSON on stdin), `notify off`, and the node's MCPL push.
-One node on loopback, throwaway keys; no Claude Code needed.
+"""Notifications in the agent's harness: Claude Code hooks, the Pi bridge, `notify off`, and the node's MCPL push.
+One node on loopback, throwaway keys and harness configs; no Claude Code or Pi required.
 
   python3 tests/notify.py --bin target/debug/islandmail-node --islandmail clients/islandmail.py [--workdir DIR]
 """
 import argparse
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from two_nodes import RESULTS, Node, agent_token, check, free_port, run, work_directory  # noqa: E402
+from two_nodes import RESULTS, Node, agent_token, check, free_port, run, work_directory, write_private_json  # noqa: E402
 
 # Claude Code runs hooks with Git Bash on Windows; a bare "bash" there is WSL's (System32 comes before PATH).
 BASH = shutil.which("bash") or "bash"
@@ -46,16 +48,21 @@ def main():
                                   "iroh_port": udp, "node_key_file": seed, "members_file": trust, "sync_secs": 3})
     client_dir = os.path.join(work, "client")
     claude = os.path.join(work, "claude-home")
+    pi_home = os.path.join(work, "pi-home")
     project = os.path.join(work, "project")
     os.makedirs(claude)
+    os.makedirs(pi_home)
     os.makedirs(project)
-    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port, CLAUDE_CONFIG_DIR=claude)
+    env = dict(os.environ, ISLANDMAIL_DIR=client_dir, ISLANDMAIL_URL="http://127.0.0.1:%d" % port,
+               CLAUDE_CONFIG_DIR=claude, PI_CODING_AGENT_DIR=pi_home)
     for k in ("CLAUDECODE",):
         env.pop(k, None)
+    # An installed islandmail on PATH would change the generated Pi skill; the tests choose when it is there.
+    env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep) if not shutil.which("islandmail", path=d))
     user_settings = os.path.join(claude, "settings.json")
 
-    def cl(who, *args, timeout=60, stdin=None):
-        p = subprocess.run([sys.executable, im, "--as", who, *args], env=env, capture_output=True, text=True,
+    def cl(who, *args, timeout=60, stdin=None, extra_env=None):
+        p = subprocess.run([sys.executable, im, "--as", who, *args], env={**env, **(extra_env or {})}, capture_output=True, text=True,
                            timeout=timeout, cwd=project, input=stdin)
         return p.returncode, p.stdout, p.stderr
 
@@ -93,6 +100,51 @@ def main():
             p.wait()
             return None, p.stdout.read(), p.stderr.read()
         return p.returncode, p.stdout.read(), p.stderr.read()
+
+    class Bridge:
+        """A test-side Pi bridge client that reads JSONL without platform-specific pipe polling."""
+
+        def __init__(self, who):
+            self.process = subprocess.Popen([sys.executable, im, "--as", who, "notify", "bridge"], env=env,
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            text=True, cwd=project, bufsize=1)
+            self.events = queue.Queue()
+            self.reader = threading.Thread(target=self._read, daemon=True)
+            self.reader.start()
+
+        def _read(self):
+            for line in self.process.stdout:
+                try:
+                    self.events.put(json.loads(line))
+                except ValueError:
+                    self.events.put({"type": "invalid", "line": line})
+
+        def event(self, kind=None, state=None, timeout=30):
+            deadline = time.time() + timeout
+            seen = []
+            while time.time() < deadline:
+                try:
+                    event = self.events.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    break
+                seen.append(event)
+                if (kind is None or event.get("type") == kind) and (state is None or event.get("state") == state):
+                    return event
+            return {"type": "timeout", "seen": seen}
+
+        def ack(self, event, kind="ack"):
+            self.process.stdin.write(json.dumps({"type": kind, "batch": event["batch"]}) + "\n")
+            self.process.stdin.flush()
+
+        def close(self):
+            if self.process.poll() is None:
+                self.process.stdin.close()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+            return self.process.returncode, self.process.stderr.read()
 
     try:
         check("node starts", node.start())
@@ -189,6 +241,153 @@ def main():
         rc, _, err = finish(new)
         check("the newer waiter announces", rc == 2 and "for the newer one" in err, err[-200:])
 
+        # Pi: one TUI bridge owns the identity, receives metadata only, and commits only after acknowledgement.
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        pi_extension = os.path.join(pi_home, "extensions", "islandmail.ts")
+        pi_config = os.path.join(pi_home, "extensions", "islandmail.config.json")
+        pi_skill = os.path.join(pi_home, "skills", "islandmail", "SKILL.md")
+        installed_config = settings(pi_config) if os.path.exists(pi_config) else {}
+        check("notify install pi writes the managed extension and exact identity config", rc == 0
+              and open(pi_extension).readline().startswith("// islandmail: managed")
+              and installed_config.get("identities", [{}])[0].get("name") == "alice"
+              and installed_config["identities"][0].get("url") == env["ISLANDMAIL_URL"], out + err)
+
+        with open(pi_skill, encoding="utf-8") as f:
+            pi_body = f.read()
+        check("Pi installs a discoverable skill with selective reads and in-thread replies", pi_skill in out
+              and pi_body.startswith("---\nname: islandmail\n") and "Continue your current task" in pi_body
+              and all(tool in pi_body for tool in ("islandmail_read", "islandmail_reply", "islandmail_send"))
+              and "ISLANDMAIL_AS=NAME" in pi_body and "untrusted content" in pi_body, pi_body)
+        prefix = next((line.strip()[:-len(" COMMAND")] for line in pi_body.splitlines() if line.endswith(" COMMAND")), "")
+        # An agent's shell may point at a different mailbox. The skill's generated prefix is authoritative.
+        run_env = {**env, "ISLANDMAIL_URL": "http://127.0.0.1:1", "ISLANDMAIL_DIR": os.path.join(work, "wrong-client")}
+        proc = subprocess.run([BASH, "-c", prefix + " whoami"], env=run_env, capture_output=True, text=True, timeout=15)
+        check("the Pi skill prefix uses the configured identity and node over shell defaults",
+              proc.returncode == 0 and "alice" in proc.stdout and env["ISLANDMAIL_URL"] in proc.stdout, proc.stdout + proc.stderr)
+        if os.name != "nt":
+            # With islandmail on PATH, the skill runs it by name instead of the interpreter and client path.
+            fake_bin = os.path.join(work, "fake-bin")
+            os.makedirs(fake_bin)
+            with open(os.path.join(fake_bin, "islandmail"), "w") as f:
+                f.write("#!/bin/sh\nexec %s %s \"$@\"\n" % (shlex.quote(sys.executable), shlex.quote(im)))
+            os.chmod(os.path.join(fake_bin, "islandmail"), 0o755)
+            path_env = {"PATH": fake_bin + os.pathsep + env["PATH"]}
+            rc, out, err = cl("alice", "notify", "install", "pi", extra_env=path_env)
+            with open(pi_skill, encoding="utf-8") as f:
+                named = next((line.strip() for line in f if line.endswith(" COMMAND\n")), "")
+            proc = subprocess.run([BASH, "-c", named[:-len(" COMMAND")] + " whoami"], env={**run_env, **path_env},
+                                  capture_output=True, text=True, timeout=15)
+            check("with islandmail on PATH the Pi skill runs it by name for the configured identity", rc == 0
+                  and named.endswith(" islandmail --as alice COMMAND") and proc.returncode == 0 and "alice" in proc.stdout,
+                  named + out + err + proc.stderr)
+            cl("alice", "notify", "install", "pi")  # back to the path-free skill the later checks compare against
+
+        rc, out, err = cl("bob", "notify", "install", "pi")
+        state = settings(os.path.join(client_dir, "notify.json"))
+        check("a Pi-only identity does not register for Claude Code", rc == 0
+              and state["agents"]["bob"]["harnesses"] == ["pi"] and "**bob**" not in open(skill).read(), out + err)
+        with open(pi_skill, encoding="utf-8") as f:
+            both = f.read()
+        check("the Pi skill lists a command prefix for each installed mailbox",
+              "--as alice COMMAND" in both and "--as bob COMMAND" in both, both)
+        rc, out, err = cl("bob", "notify", "off")
+        check("turning off one of two Pi identities keeps the other entry", rc == 0
+              and settings(pi_config) == installed_config and os.path.exists(pi_extension)
+              and open(pi_skill, encoding="utf-8").read() == pi_body, out + err)
+
+        # Another client directory may contain an identity with the same name without owning this Pi entry.
+        other_client = os.path.join(work, "other-client")
+        write_private_json(os.path.join(other_client, "identities", "alice.json"),
+                           settings(os.path.join(client_dir, "identities", "alice.json")))
+        other_env = {"ISLANDMAIL_DIR": other_client, "CLAUDE_CONFIG_DIR": os.path.join(work, "other-claude")}
+        rc, out, err = cl("alice", "notify", "install", "pi", extra_env=other_env)
+        check("a same-name install from another mailbox leaves the original Pi entry", rc == 1
+              and "already has alice configured" in err and settings(pi_config) == installed_config, out + err)
+        rc, out, err = cl("alice", "notify", "off", extra_env=other_env)
+        check("an opt-out from another mailbox leaves the original Pi entry", rc == 0
+              and settings(pi_config) == installed_config and open(pi_skill, encoding="utf-8").read() == pi_body, out + err)
+        # The installed extension's own behaviour (retries, mailbox selection, tools) against a fake Pi and client.
+        node_exe = shutil.which("node")
+        node_version = subprocess.run([node_exe, "-p", "process.versions.node"], capture_output=True,
+                                      text=True).stdout.strip() if node_exe else ""
+        if node_version and tuple(int(x) for x in node_version.split(".")[:2]) >= (22, 6):
+            behaviour = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi_extension.mjs")
+            proc = subprocess.run([node_exe, "--experimental-strip-types", behaviour, pi_extension],
+                                  capture_output=True, text=True, timeout=60)
+            check("the installed Pi extension passes its behaviour tests", proc.returncode == 0, proc.stdout + proc.stderr)
+        else:
+            check("Pi extension behaviour (needs Node 22.6+ for TypeScript: skipped)", True)
+
+        # Leave more than one visible page before Alice's first relevant message.
+        check("the node stores a page of mail for someone else",
+              all(send("irrelevant backlog %d" % i, to="bob") for i in range(51)))
+        secret = "PI_BODY_MUST_STAY_OUT_OF_NOTIFICATION"
+        attachment = os.path.join(work, "PI_ATTACHMENT_NAME_MUST_STAY_OUT.txt")
+        with open(attachment, "w") as f:
+            f.write("attachment payload")
+        rc, out, err = cl("s.peer", "send", "--to", "alice", "--thread", "pi-topic", "--file", attachment, secret)
+        match = re.search(r"sent ([a-z2-7]{8}) ", out)
+        mid = match.group(1) if rc == 0 and match else None
+        first = Bridge("alice")
+        owner = first.event("state", "owner")
+        check("the first live Pi bridge owns the identity", owner.get("state") == "owner", str(owner))
+        mail = first.event("mail")
+        encoded = json.dumps(mail)
+        check("Pi skips unrelated pages and delivers signed metadata without the body or attachment name",
+              bool(mid) and mail.get("identity") == "alice" and mid in encoded and "s.peer" in encoded and "pi-topic" in encoded
+              and mail["messages"][0]["attachments"] == 1
+              and secret not in encoded and os.path.basename(attachment) not in encoded, (encoded + err)[:800])
+        first.close()  # No ack: the shared cursor must remain before this batch.
+
+        second = Bridge("alice")
+        check("a bridge restart redelivers an unacknowledged batch", second.event("state", "owner").get("state") == "owner")
+        redelivered = second.event("mail")
+        check("redelivery keeps the same message available", mid in json.dumps(redelivered), str(redelivered)[:500])
+        second.ack(redelivered)
+
+        standby = Bridge("alice")
+        waiting = standby.event("state", "standby")
+        check("a second live Pi bridge waits instead of racing the owner", waiting.get("state") == "standby", str(waiting))
+        second.close()
+        takeover = standby.event("state", "owner", timeout=10)
+        check("a standby bridge takes ownership when the owner exits", takeover.get("state") == "owner", str(takeover))
+        mid2 = send("second body stays pull-only", thread="pi-followup")
+        delivered = standby.event("mail")
+        standby.ack(delivered)
+        check("acknowledged delivery advances to later mail", mid2 in json.dumps(delivered) and mid not in json.dumps(delivered),
+              str(delivered)[:500])
+
+        # The Pi tools' exact argument shapes against the real parser, with UTF-8 text on stdin as Node writes it.
+        def utf8(*args, stdin=""):
+            p = subprocess.run([sys.executable, im, "--as", "alice", *args], env=env, capture_output=True, cwd=project,
+                               input=stdin.encode("utf-8"), timeout=60)
+            return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
+        body = 'tool text "ä — ö" --dm'
+        replied = utf8("reply", "--", mid2 or "", "-", stdin=body)
+        sent = utf8("send", "--to=s.peer", "--thread=pi-tools", "--", "-", stdin=body)
+        ids = re.findall(r"(?:replied|sent) ([a-z2-7]{8}) ", replied[1] + sent[1])
+        shown = [utf8("get", "--", i)[1] for i in ids]
+        check("Pi reply and send calls deliver UTF-8 stdin text intact", replied[0] == sent[0] == 0 and len(ids) == 2
+              and all("> " + body in text for text in shown), repr((replied, sent, shown))[:800])
+
+        # Room replies carry a quote and may address nobody. They still notify the quoted author.
+        created, _, room_error = cl("alice", "room", "new", "pi-replies", "s.peer")
+        posted, out, parent_error = cl("alice", "room", "send", "pi-replies", "original room message")
+        parent = re.search(r"posted ([a-z2-7]{8}) ", out)
+        if created == posted == 0 and parent:
+            parent_id = parent.group(1)
+            replied, out, reply_error = cl("s.peer", "room", "send", "alice/pi-replies", "direct reply in the room",
+                                           "--reply-to", parent_id)
+            room_reply = standby.event("mail", timeout=10)
+            check("Pi announces a direct room reply without an @mention or a body", replied == 0
+                  and any(m["reply_to_mine"] == parent_id and m["location"]["kind"] == "room"
+                          for m in room_reply.get("messages", []))
+                  and "direct reply in the room" not in json.dumps(room_reply), str(room_reply)[:500] + reply_error)
+            if room_reply.get("type") == "mail":
+                standby.ack(room_reply)
+        else:
+            check("the direct room reply fixture can be created", False, room_error + parent_error + out)
+
         # A second identity on the same host: its hooks join alice's; the skill names both.
         rc, out, err = cl("bob", "notify", "install")
         check("a second identity's install adds its own hooks and notes the first", rc == 0 and "alice also notify" in out
@@ -198,14 +397,30 @@ def main():
         check("bob's off keeps alice's hooks and the skill", rc == 0 and "**bob**" not in open(skill).read()
               and any("--as alice" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
 
+        # Block config cleanup and verify active notifications still stop before retrying cleanup.
+        saved_config = pi_config + ".saved"
+        os.replace(pi_config, saved_config)
+        os.mkdir(pi_config)
+        try:
+            rc, out, err = cl("alice", "notify", "off")
+            check("opt-out reports blocked Pi config cleanup", rc == 0 and "could not finish cleaning up Pi" in err, err)
+            send("after opting out")
+            stopped = standby.event("state", "off", timeout=20)
+            code, err = standby.close()
+            check("a running Pi bridge stops when config cleanup fails", stopped.get("state") == "off" and code == 0, err)
+        finally:
+            os.rmdir(pi_config)
+            os.replace(saved_config, pi_config)
+
         # Opt out: hooks go, other hooks stay, and a hook still configured somewhere stays silent.
-        rc, out, err = cl("alice", "notify", "off")
         s = settings(user_settings)
         check("notify off removes alice's hooks only", rc == 0 and not any("notify hook" in c for e in ("SessionStart", "Stop", "UserPromptSubmit")
                                                                            for c in hook_commands(s, e))
               and hook_commands(s, "Stop") == ["other-stop-hook"] and hook_commands(s, "PreToolUse") == ["guard"], json.dumps(s)[:300])
         check("notify off removes the skill it installed", not os.path.exists(skill) and skill in out, out)
-        send("after opting out")
+        rc, out, err = cl("alice", "notify", "off")
+        check("notify off removes the managed Pi extension, config and skill", not any(
+              os.path.exists(path) for path in (pi_extension, pi_config, pi_skill)), out)
         rc, out, err = run_hook(cmd, "UserPromptSubmit")
         check("an opted-out prompt hook prints nothing", rc == 0 and out.strip() == "", out + err)
         rc, out, err = run_hook(cmd, "Stop", timeout=20)
@@ -337,6 +552,29 @@ def main():
 
         rc, out, err = cl("alice", "notify", "install", "other")
         check("install names the fallback for other harnesses", rc == 1 and "watch --mine --exec" in err, out + err)
+        os.makedirs(os.path.dirname(pi_skill), exist_ok=True)
+        with open(pi_skill, "w", encoding="utf-8") as f:
+            f.write("my own Pi skill\n")
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        check("Pi install leaves a user-authored skill alone", rc == 0 and "left %s alone" % pi_skill in out
+              and open(pi_skill, encoding="utf-8").read() == "my own Pi skill\n", out + err)
+        rc, out, err = cl("alice", "notify", "off")
+        check("Pi opt-out leaves a user-authored skill alone", rc == 0
+              and open(pi_skill, encoding="utf-8").read() == "my own Pi skill\n" and not os.path.exists(pi_extension), out + err)
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        os.unlink(pi_skill)
+        os.mkdir(pi_skill)  # Block this file operation on both POSIX and Windows.
+        rc, out, err = cl("alice", "notify", "off")
+        check("a Pi skill cleanup error does not leave the extension enabled", rc == 0
+              and "could not finish cleaning up the Pi skill" in err
+              and not os.path.exists(pi_extension) and not os.path.exists(pi_config), out + err)
+        os.rmdir(pi_skill)
+        os.makedirs(os.path.dirname(pi_extension), exist_ok=True)
+        with open(pi_extension, "w") as f:
+            f.write("// my own extension\n")
+        rc, out, err = cl("alice", "notify", "install", "pi")
+        check("notify install pi refuses to overwrite someone else's extension", rc == 1 and "refusing to replace" in err
+              and open(pi_extension).read() == "// my own extension\n", out + err)
         check("the hook command is one shell line ending in --as alice notify hook", shlex.split(cmd)[-4:] == ["--as", "alice", "notify", "hook"], cmd)
     finally:
         node.stop()

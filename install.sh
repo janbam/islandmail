@@ -50,14 +50,14 @@ case "$os/$arch" in
     *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p islandmail-node" ;;
 esac
 NODE_ASSET="islandmail-node-$plat"
-FILES=("$NODE_ASSET" islandmail.py requirements.txt SHA256SUMS)
+FILES=("$NODE_ASSET" islandmail.py requirements.txt)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 if [ -n "$FROM" ]; then
-    for f in "${FILES[@]}"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
     say "Installing islandmail ($plat) from $FROM"
+    cp "$FROM/SHA256SUMS" "$tmp/SHA256SUMS" || die "$FROM has no SHA256SUMS"
 else
     # The release: --tag, else the latest full release if it has this platform's binary, else the newest release
     # (prereleases included) that does.
@@ -73,6 +73,15 @@ else
     fi
     say "Installing islandmail $TAG ($plat)"
     base="https://github.com/$REPO/releases/download/$TAG"
+    "${CURL[@]}" --max-time 30 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "download from $base failed"
+fi
+
+# Release manifests predating Pi support list only the original client files.
+checksum() { awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"; }
+if [ -n "$(checksum islandmail-pi.ts)" ]; then FILES+=(islandmail-pi.ts); fi
+if [ -n "$FROM" ]; then
+    for f in "${FILES[@]}"; do cp "$FROM/$f" "$tmp/$f" || die "$FROM has no $f"; done
+else
     dl=()
     for f in "${FILES[@]}"; do dl+=(-o "$tmp/$f" "$base/$f"); done
     "${CURL[@]}" --max-time 300 "${dl[@]}" || die "download from $base failed"
@@ -81,8 +90,8 @@ fi
 # Every file against SHA256SUMS.
 if command -v sha256sum >/dev/null; then sum() { sha256sum "$1" | cut -d' ' -f1; }
 else sum() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
-for f in "$NODE_ASSET" islandmail.py requirements.txt; do
-    want=$(awk -v n="$f" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
+for f in "${FILES[@]}"; do
+    want=$(checksum "$f")
     [ -n "$want" ] || die "SHA256SUMS has no line for $f"
     [ "$(sum "$tmp/$f")" = "$want" ] || die "checksum mismatch for $f: refusing to install"
 done
@@ -93,7 +102,7 @@ mkdir -p "$BIN_DIR" "$SHARE"
 cp "$tmp/$NODE_ASSET" "$BIN_DIR/.islandmail-node.new"
 chmod 755 "$BIN_DIR/.islandmail-node.new"
 mv -f "$BIN_DIR/.islandmail-node.new" "$BIN_DIR/islandmail-node"
-cp "$tmp/islandmail.py" "$tmp/requirements.txt" "$SHARE/"
+for f in "${FILES[@]:1}"; do cp "$tmp/$f" "$SHARE/"; done
 
 # The client's private Python environment (uv when present: much faster than venv + pip).
 venv="$SHARE/venv"
